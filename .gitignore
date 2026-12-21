@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment & secrets
+.env
+.env.*
+
+# Generated pipeline artifacts
+outputs/
+eda_analysis.png
+confusion_matrices.png
+roc_curves.png
+feature_importance.png
+probability_distribution.png
+model_comparison.csv
+feature_importance.csv
+scored_prospects.csv
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
