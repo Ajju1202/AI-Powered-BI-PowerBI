@@ -10,10 +10,12 @@ Author: ARJUN
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from pathlib import Path
 from typing import Any
 
+import joblib
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -30,7 +32,7 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
@@ -142,6 +144,15 @@ def load_datasets(train_path: Path, prospects_path: Path) -> tuple[pd.DataFrame,
         "ProspectiveBuyer",
     )
 
+    if df_sales.empty:
+        raise ValueError("SalesTraining dataset is empty.")
+    if df_prospects.empty:
+        raise ValueError("ProspectiveBuyer dataset is empty.")
+
+    target_values = set(df_sales[TARGET_COL].dropna().unique().tolist())
+    if target_values != {0, 1}:
+        raise ValueError(f"Expected binary Buyer target {{0, 1}}, got {sorted(target_values)}")
+
     df_sales = df_sales.copy()
     df_prospects = df_prospects.copy()
     df_prospects["Education"] = normalize_education(df_prospects["Education"])
@@ -162,28 +173,39 @@ def _apply_binary_mappings(df: pd.DataFrame, dataset_name: str) -> pd.DataFrame:
                 f"Unexpected or missing values in {dataset_name}.{col}: {unexpected}"
             )
         encoded[col] = mapped.astype(int)
+    for col in MULTI_CAT_COLS:
+        encoded[col] = encoded[col].astype(str)
     return encoded
 
 
 def encode_features(
     X_train_raw: pd.DataFrame,
     X_test_raw: pd.DataFrame,
-    X_prospect_raw: pd.DataFrame,
+    X_prospect_raw: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Encode features using training data schema only to prevent data leakage."""
+    """Encode features strictly from training reference categories to prevent leakage.
+
+    Uses drop_first=True only on the training split so test/prospect splits keep
+    the exact same baseline reference category even when unseen earlier categories
+    appear or the training baseline category is absent.
+    """
     train_bin = _apply_binary_mappings(X_train_raw[COMMON_FEATURES], "train")
     test_bin = _apply_binary_mappings(X_test_raw[COMMON_FEATURES], "test")
-    prospect_bin = _apply_binary_mappings(X_prospect_raw[COMMON_FEATURES], "prospect")
 
     X_train = pd.get_dummies(train_bin, columns=MULTI_CAT_COLS, drop_first=True)
     feature_columns = X_train.columns.tolist()
 
-    X_test = pd.get_dummies(test_bin, columns=MULTI_CAT_COLS, drop_first=True).reindex(
+    X_test = pd.get_dummies(test_bin, columns=MULTI_CAT_COLS, drop_first=False).reindex(
         columns=feature_columns, fill_value=0
     )
-    X_prospect = pd.get_dummies(
-        prospect_bin, columns=MULTI_CAT_COLS, drop_first=True
-    ).reindex(columns=feature_columns, fill_value=0)
+
+    if X_prospect_raw is None:
+        X_prospect = pd.DataFrame(columns=feature_columns)
+    else:
+        prospect_bin = _apply_binary_mappings(X_prospect_raw[COMMON_FEATURES], "prospect")
+        X_prospect = pd.get_dummies(
+            prospect_bin, columns=MULTI_CAT_COLS, drop_first=False
+        ).reindex(columns=feature_columns, fill_value=0)
 
     return X_train, X_test, X_prospect
 
@@ -218,6 +240,38 @@ def build_models(random_state: int = 42) -> dict[str, Any]:
             min_samples_split=10,
             random_state=random_state,
         ),
+    }
+
+
+def run_cross_validation(
+    X_raw: pd.DataFrame,
+    y_all: pd.Series,
+    cv_folds: int = 5,
+    random_state: int = 42,
+) -> dict[str, tuple[float, float]]:
+    """Compute leakage-free Stratified K-Fold AUC-ROC mean and std for each model."""
+    if cv_folds < 2:
+        raise ValueError(f"cv_folds must be >= 2, got {cv_folds}")
+
+    skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state)
+    fold_aucs: dict[str, list[float]] = {name: [] for name in build_models(random_state)}
+
+    for train_idx, val_idx in skf.split(X_raw, y_all):
+        X_tr_raw = X_raw.iloc[train_idx]
+        X_va_raw = X_raw.iloc[val_idx]
+        y_tr = y_all.iloc[train_idx]
+        y_va = y_all.iloc[val_idx]
+
+        X_tr, X_va, _ = encode_features(X_tr_raw, X_va_raw, None)
+        fold_models = build_models(random_state=random_state)
+        for name, model in fold_models.items():
+            model.fit(X_tr, y_tr)
+            y_prob = model.predict_proba(X_va)[:, 1]
+            fold_aucs[name].append(float(roc_auc_score(y_va, y_prob)))
+
+    return {
+        name: (float(np.mean(scores)), float(np.std(scores)))
+        for name, scores in fold_aucs.items()
     }
 
 
@@ -540,9 +594,16 @@ def run_pipeline(
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     test_size: float = 0.2,
     random_state: int = 42,
+    cv_folds: int = 5,
+    skip_plots: bool = False,
     no_show: bool = True,
 ) -> dict[str, Any]:
     """Run the full buyer propensity training, evaluation, and scoring pipeline."""
+    if not 0.0 < test_size < 1.0:
+        raise ValueError(f"test_size must be between 0 and 1, got {test_size}")
+    if cv_folds != 0 and cv_folds < 2:
+        raise ValueError(f"cv_folds must be 0 (disabled) or >= 2, got {cv_folds}")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     df_sales, df_prospects = load_datasets(train_path, prospects_path)
 
@@ -558,38 +619,89 @@ def run_pipeline(
     )
     X_train, X_test, X_prospect = encode_features(X_train_raw, X_test_raw, df_prospects)
 
-    generate_eda_plots(df_sales, output_dir, no_show=no_show)
+    if not skip_plots:
+        generate_eda_plots(df_sales, output_dir, no_show=no_show)
 
     comparison_df, models, predictions, best_model_name = train_and_evaluate_models(
         X_train, X_test, y_train, y_test, random_state=random_state
     )
+
+    selection_metric = "AUC_ROC"
+    if cv_folds >= 2:
+        cv_scores = run_cross_validation(X_raw, y_all, cv_folds=cv_folds, random_state=random_state)
+        comparison_df["CV_AUC_Mean"] = comparison_df["Model"].map(lambda m: cv_scores[m][0])
+        comparison_df["CV_AUC_Std"] = comparison_df["Model"].map(lambda m: cv_scores[m][1])
+        selection_metric = "CV_AUC_Mean"
+        best_model_name = str(comparison_df.loc[comparison_df["CV_AUC_Mean"].idxmax(), "Model"])
+
     comparison_path = output_dir / "model_comparison.csv"
     comparison_df.to_csv(comparison_path, index=False)
 
     best_model = models[best_model_name]
     LOGGER.info("Model comparison:\n%s", comparison_df.to_string(index=False, float_format="%.4f"))
-    LOGGER.info("Selected best model by AUC-ROC: %s", best_model_name)
+    LOGGER.info("Selected best model by %s: %s", selection_metric, best_model_name)
 
-    generate_evaluation_plots(y_test, predictions, output_dir, no_show=no_show)
+    if not skip_plots:
+        generate_evaluation_plots(y_test, predictions, output_dir, no_show=no_show)
 
     feature_imp_df = extract_feature_importance(best_model, X_train.columns.tolist())
     feature_imp_path = output_dir / "feature_importance.csv"
     feature_imp_df.to_csv(feature_imp_path, index=False)
-    generate_feature_importance_plot(feature_imp_df, best_model_name, output_dir, no_show=no_show)
+    if not skip_plots:
+        generate_feature_importance_plot(feature_imp_df, best_model_name, output_dir, no_show=no_show)
 
     scored_prospects = score_prospects(df_prospects, X_prospect, best_model)
     scored_path = output_dir / "scored_prospects.csv"
     scored_prospects.to_csv(scored_path, index=False)
-    generate_probability_distribution_plot(scored_prospects, output_dir, no_show=no_show)
+    if not skip_plots:
+        generate_probability_distribution_plot(scored_prospects, output_dir, no_show=no_show)
 
-    tier_counts = scored_prospects["PriorityTier"].value_counts().to_dict()
+    tier_counts = {
+        tier: int((scored_prospects["PriorityTier"] == tier).sum())
+        for tier in ("High", "Medium", "Low")
+    }
     LOGGER.info("Scored %d prospects -> %s", len(scored_prospects), tier_counts)
+
+    model_bundle_path = output_dir / "best_model.joblib"
+    joblib.dump(
+        {
+            "model": best_model,
+            "model_name": best_model_name,
+            "feature_columns": X_train.columns.tolist(),
+            "selection_metric": selection_metric,
+            "cv_folds": cv_folds,
+            "random_state": random_state,
+        },
+        model_bundle_path,
+    )
+
+    best_row = comparison_df.loc[comparison_df["Model"] == best_model_name].iloc[0].to_dict()
+    metadata = {
+        "best_model_name": best_model_name,
+        "selection_metric": selection_metric,
+        "best_model_metrics": {
+            k: (float(v) if isinstance(v, (int, float, np.floating, np.integer)) else v)
+            for k, v in best_row.items()
+        },
+        "train_rows": len(df_sales),
+        "prospect_rows": len(df_prospects),
+        "encoded_features": X_train.shape[1],
+        "test_size": test_size,
+        "cv_folds": cv_folds,
+        "random_state": random_state,
+        "priority_tier_counts": tier_counts,
+    }
+    metadata_path = output_dir / "run_metadata.json"
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
     return {
         "best_model_name": best_model_name,
+        "selection_metric": selection_metric,
         "comparison": comparison_df,
         "feature_importance": feature_imp_df,
         "scored_prospects": scored_prospects,
+        "model_bundle_path": model_bundle_path,
+        "metadata_path": metadata_path,
         "output_dir": output_dir,
     }
 
@@ -603,7 +715,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prospects-csv", type=Path, default=DEFAULT_PROSPECTS_CSV, help="Path to ProspectiveBuyer.csv")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="Directory for CSV and PNG outputs")
     parser.add_argument("--test-size", type=float, default=0.2, help="Fraction of labeled data held out for testing")
+    parser.add_argument("--cv-folds", type=int, default=5, help="Stratified K-Fold count for model selection (0 disables CV)")
     parser.add_argument("--random-state", type=int, default=42, help="Random seed for reproducibility")
+    parser.add_argument("--skip-plots", action="store_true", help="Skip generating PNG charts")
     parser.add_argument("--show", action="store_true", help="Display plots interactively in addition to saving them")
     return parser
 
@@ -618,6 +732,8 @@ def main(argv: list[str] | None = None) -> None:
         output_dir=args.output_dir,
         test_size=args.test_size,
         random_state=args.random_state,
+        cv_folds=args.cv_folds,
+        skip_plots=args.skip_plots,
         no_show=not args.show,
     )
 

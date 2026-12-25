@@ -23,12 +23,13 @@ This project solves that problem by:
 ## Key Features
 
 * Machine Learning model comparison (Logistic Regression with `StandardScaler`, Random Forest, Decision Tree)
-* Leakage-free feature encoding (fitted strictly on training splits)
-* Validation of required columns, binary encodings, and probability thresholds
-* Automatic selection of the highest AUC-ROC model for prospect scoring
+* Leakage-free feature encoding (training reference categories preserved across test & prospect splits)
+* Validation of required columns, binary encodings, target classes, CV/split args, and probability thresholds
+* Leakage-free Stratified K-Fold cross-validation (`--cv-folds`, default `5`) for robust model selection
+* Automatic persistence of `best_model.joblib` and `run_metadata.json` for reproducible Power BI refreshes
 * Customer segmentation (`High` ≥ 0.70, `Medium` ≥ 0.40, `Low` < 0.40)
-* Feature importance extraction and evaluation visualizations
-* Reproducible CLI interface (`--train-csv`, `--prospects-csv`, `--output-dir`, `--test-size`, `--random-state`, `--show`)
+* Feature importance extraction and evaluation visualizations (optional `--skip-plots`)
+* Reproducible CLI interface (`--train-csv`, `--prospects-csv`, `--output-dir`, `--test-size`, `--cv-folds`, `--random-state`, `--skip-plots`, `--show`)
 * Automated unit & end-to-end tests with GitHub Actions CI
 
 ---
@@ -50,19 +51,19 @@ This project solves that problem by:
 
 ## Model Performance
 
-Measured by running `python main.py` with the default 80/20 stratified split (`random_state=42`):
+Measured by running `python main.py` with the default 80/20 stratified split and 5-fold Stratified CV (`random_state=42`):
 
-| Model | Accuracy | Precision | Recall | F1 Score | AUC-ROC |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Logistic Regression | 0.6311 | 0.6075 | 0.5420 | 0.5729 | 0.6627 |
-| Random Forest | 0.7155 | 0.7339 | 0.5910 | 0.6548 | 0.7887 |
-| **Decision Tree** *(selected)* | **0.7372** | **0.7218** | **0.6905** | **0.7058** | **0.7969** |
+| Model | Accuracy | Precision | Recall | F1 Score | Holdout AUC | 5-Fold CV AUC |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Logistic Regression | 0.6311 | 0.6075 | 0.5420 | 0.5729 | 0.6627 | 0.6660 ± 0.0151 |
+| Random Forest | 0.7104 | 0.7318 | 0.5770 | 0.6453 | 0.7886 | 0.7717 ± 0.0096 |
+| **Decision Tree** *(selected)* | **0.7372** | **0.7218** | **0.6905** | **0.7058** | **0.7969** | **0.7773 ± 0.0058** |
 
 Prospect scoring summary on the 2,059 records (`outputs/scored_prospects.csv`):
 
-* **High** (≥ 0.70): 482
+* **High** (≥ 0.70): 494
 * **Medium** (0.40–0.69): 608
-* **Low** (< 0.40): 969
+* **Low** (< 0.40): 957
 
 *(Note: Metrics above reflect the current leakage-free pipeline on `SalesTraining.csv`.)*
 
@@ -96,11 +97,13 @@ pip install -r requirements.txt
 python main.py
 ```
 
-By default, all generated CSVs and charts are saved to `outputs/` without blocking on interactive plot windows:
+By default, all generated CSVs, model artifacts, metadata, and charts are saved to `outputs/` without blocking on interactive plot windows:
 
 * `outputs/model_comparison.csv`
 * `outputs/feature_importance.csv`
 * `outputs/scored_prospects.csv`
+* `outputs/best_model.joblib`
+* `outputs/run_metadata.json`
 * `outputs/eda_analysis.png`
 * `outputs/confusion_matrices.png`
 * `outputs/roc_curves.png`
@@ -110,7 +113,7 @@ By default, all generated CSVs and charts are saved to `outputs/` without blocki
 Optional CLI flags:
 
 ```bash
-python main.py --train-csv SalesTraining.csv --prospects-csv ProspectiveBuyer.csv --output-dir outputs --test-size 0.2 --random-state 42 --show
+python main.py --train-csv SalesTraining.csv --prospects-csv ProspectiveBuyer.csv --output-dir outputs --test-size 0.2 --cv-folds 5 --random-state 42 --skip-plots --show
 ```
 
 3. Load `outputs/scored_prospects.csv` into Power BI and refresh your dashboard visuals.
