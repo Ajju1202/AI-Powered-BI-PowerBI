@@ -20,7 +20,8 @@ import matplotlib
 import numpy as np
 import pandas as pd
 import seaborn as sns
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
@@ -149,7 +150,10 @@ def load_datasets(train_path: Path, prospects_path: Path) -> tuple[pd.DataFrame,
     if df_prospects.empty:
         raise ValueError("ProspectiveBuyer dataset is empty.")
 
-    target_values = set(df_sales[TARGET_COL].dropna().unique().tolist())
+    if df_sales[TARGET_COL].isna().any():
+        raise ValueError(f"SalesTraining.{TARGET_COL} contains missing values.")
+
+    target_values = set(df_sales[TARGET_COL].unique().tolist())
     if target_values != {0, 1}:
         raise ValueError(f"Expected binary Buyer target {{0, 1}}, got {sorted(target_values)}")
 
@@ -174,8 +178,20 @@ def _apply_binary_mappings(df: pd.DataFrame, dataset_name: str) -> pd.DataFrame:
             )
         encoded[col] = mapped.astype(int)
     for col in MULTI_CAT_COLS:
-        encoded[col] = encoded[col].astype(str)
+        encoded[col] = encoded[col].fillna("Unknown").astype(str)
     return encoded
+
+
+def encode_prospects_for_columns(
+    X_prospect_raw: pd.DataFrame,
+    feature_columns: list[str],
+    dataset_name: str = "prospect",
+) -> pd.DataFrame:
+    """Encode prospect rows to match a fixed training feature-column schema."""
+    prospect_bin = _apply_binary_mappings(X_prospect_raw[COMMON_FEATURES], dataset_name)
+    return pd.get_dummies(
+        prospect_bin, columns=MULTI_CAT_COLS, drop_first=False
+    ).reindex(columns=feature_columns, fill_value=0)
 
 
 def encode_features(
@@ -190,22 +206,16 @@ def encode_features(
     appear or the training baseline category is absent.
     """
     train_bin = _apply_binary_mappings(X_train_raw[COMMON_FEATURES], "train")
-    test_bin = _apply_binary_mappings(X_test_raw[COMMON_FEATURES], "test")
-
     X_train = pd.get_dummies(train_bin, columns=MULTI_CAT_COLS, drop_first=True)
     feature_columns = X_train.columns.tolist()
 
-    X_test = pd.get_dummies(test_bin, columns=MULTI_CAT_COLS, drop_first=False).reindex(
-        columns=feature_columns, fill_value=0
-    )
-
+    X_test = encode_prospects_for_columns(X_test_raw, feature_columns, dataset_name="test")
     if X_prospect_raw is None:
         X_prospect = pd.DataFrame(columns=feature_columns)
     else:
-        prospect_bin = _apply_binary_mappings(X_prospect_raw[COMMON_FEATURES], "prospect")
-        X_prospect = pd.get_dummies(
-            prospect_bin, columns=MULTI_CAT_COLS, drop_first=False
-        ).reindex(columns=feature_columns, fill_value=0)
+        X_prospect = encode_prospects_for_columns(
+            X_prospect_raw, feature_columns, dataset_name="prospect"
+        )
 
     return X_train, X_test, X_prospect
 
@@ -238,6 +248,11 @@ def build_models(random_state: int = 42) -> dict[str, Any]:
         "Decision Tree": DecisionTreeClassifier(
             max_depth=8,
             min_samples_split=10,
+            random_state=random_state,
+        ),
+        "Hist Gradient Boosting": HistGradientBoostingClassifier(
+            max_iter=150,
+            max_depth=6,
             random_state=random_state,
         ),
     }
@@ -318,13 +333,30 @@ def train_and_evaluate_models(
     return comparison_df, models, predictions, best_model_name
 
 
-def extract_feature_importance(model: Any, feature_names: list[str]) -> pd.DataFrame:
-    """Extract ranked feature importance from tree-based or linear pipeline models."""
+def extract_feature_importance(
+    model: Any,
+    feature_names: list[str],
+    X_eval: pd.DataFrame | None = None,
+    y_eval: pd.Series | None = None,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """Extract ranked feature importance from tree, linear, or permutation-evaluated models."""
     estimator = model.steps[-1][1] if isinstance(model, Pipeline) else model
     if hasattr(estimator, "feature_importances_"):
         importances = np.asarray(estimator.feature_importances_, dtype=float)
     elif hasattr(estimator, "coef_"):
         importances = np.abs(np.asarray(estimator.coef_[0], dtype=float))
+    elif X_eval is not None and y_eval is not None:
+        perm = permutation_importance(
+            model,
+            X_eval,
+            y_eval,
+            scoring="roc_auc",
+            n_repeats=5,
+            random_state=random_state,
+            n_jobs=-1,
+        )
+        importances = np.maximum(np.asarray(perm.importances_mean, dtype=float), 0.0)
     else:
         raise ValueError(f"Unsupported model type for feature importance: {type(model).__name__}")
 
@@ -352,6 +384,42 @@ def score_prospects(
     scored["PriorityTier"] = [assign_priority_tier(float(p)) for p in probabilities]
     scored["ProbabilityPct"] = (probabilities * 100).round(1)
     return scored.sort_values("BuyProbability", ascending=False).reset_index(drop=True)
+
+
+def score_from_bundle(
+    model_bundle_path: Path,
+    prospects_path: Path,
+    output_csv: Path,
+) -> pd.DataFrame:
+    """Score a prospective buyers CSV using a previously saved best_model.joblib bundle."""
+    if not model_bundle_path.is_file():
+        raise FileNotFoundError(f"Model bundle not found: {model_bundle_path}")
+    if not prospects_path.is_file():
+        raise FileNotFoundError(f"Prospects dataset not found: {prospects_path}")
+
+    bundle = joblib.load(model_bundle_path)
+    required_keys = {"model", "feature_columns"}
+    if not required_keys.issubset(bundle):
+        raise ValueError(f"Model bundle missing required keys: {sorted(required_keys)}")
+
+    df_prospects = pd.read_csv(prospects_path)
+    validate_required_columns(
+        df_prospects,
+        list(dict.fromkeys([*COMMON_FEATURES, *PROSPECT_OUTPUT_COLUMNS])),
+        "ProspectiveBuyer",
+    )
+    if df_prospects.empty:
+        raise ValueError("ProspectiveBuyer dataset is empty.")
+
+    df_prospects = df_prospects.copy()
+    df_prospects["Education"] = normalize_education(df_prospects["Education"])
+    X_prospect = encode_prospects_for_columns(df_prospects, bundle["feature_columns"])
+    scored = score_prospects(df_prospects, X_prospect, bundle["model"])
+
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    scored.to_csv(output_csv, index=False)
+    LOGGER.info("Scored %d prospects from %s -> %s", len(scored), model_bundle_path, output_csv)
+    return scored
 
 
 def generate_eda_plots(df_sales: pd.DataFrame, output_dir: Path, no_show: bool) -> Path:
@@ -452,7 +520,7 @@ def generate_evaluation_plots(
 ) -> tuple[Path, Path]:
     """Generate confusion matrix and ROC curve comparison plots."""
     plt = _get_pyplot(no_show)
-    colors = ["#3498db", "#2ecc71", "#e74c3c"]
+    colors = ["#3498db", "#2ecc71", "#e74c3c", "#9b59b6"]
 
     fig, axes = plt.subplots(1, len(predictions), figsize=(6 * len(predictions), 5))
     axes_list = np.atleast_1d(axes)
@@ -644,7 +712,13 @@ def run_pipeline(
     if not skip_plots:
         generate_evaluation_plots(y_test, predictions, output_dir, no_show=no_show)
 
-    feature_imp_df = extract_feature_importance(best_model, X_train.columns.tolist())
+    feature_imp_df = extract_feature_importance(
+        best_model,
+        X_train.columns.tolist(),
+        X_eval=X_test,
+        y_eval=y_test,
+        random_state=random_state,
+    )
     feature_imp_path = output_dir / "feature_importance.csv"
     feature_imp_df.to_csv(feature_imp_path, index=False)
     if not skip_plots:
@@ -717,6 +791,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test-size", type=float, default=0.2, help="Fraction of labeled data held out for testing")
     parser.add_argument("--cv-folds", type=int, default=5, help="Stratified K-Fold count for model selection (0 disables CV)")
     parser.add_argument("--random-state", type=int, default=42, help="Random seed for reproducibility")
+    parser.add_argument("--score-only", action="store_true", help="Score prospects using a saved best_model.joblib bundle without retraining")
+    parser.add_argument("--model-bundle", type=Path, default=DEFAULT_OUTPUT_DIR / "best_model.joblib", help="Saved model bundle path for --score-only")
+    parser.add_argument("--output-csv", type=Path, default=DEFAULT_OUTPUT_DIR / "scored_prospects.csv", help="Output CSV path for --score-only")
     parser.add_argument("--skip-plots", action="store_true", help="Skip generating PNG charts")
     parser.add_argument("--show", action="store_true", help="Display plots interactively in addition to saving them")
     return parser
@@ -726,6 +803,13 @@ def main(argv: list[str] | None = None) -> None:
     """CLI entry point."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     args = build_parser().parse_args(argv)
+    if args.score_only:
+        score_from_bundle(
+            model_bundle_path=args.model_bundle,
+            prospects_path=args.prospects_csv,
+            output_csv=args.output_csv,
+        )
+        return
     run_pipeline(
         train_path=args.train_csv,
         prospects_path=args.prospects_csv,

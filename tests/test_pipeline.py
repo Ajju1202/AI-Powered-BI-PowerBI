@@ -15,6 +15,7 @@ from main import (
     extract_feature_importance,
     normalize_education,
     run_pipeline,
+    score_from_bundle,
     score_prospects,
     train_and_evaluate_models,
 )
@@ -153,12 +154,19 @@ def test_train_evaluate_importance_and_score() -> None:
         X_train, X_test, y_train, y_test, random_state=42
     )
 
-    assert set(comparison_df["Model"]) == {"Logistic Regression", "Random Forest", "Decision Tree"}
+    assert set(comparison_df["Model"]) == {
+        "Logistic Regression",
+        "Random Forest",
+        "Decision Tree",
+        "Hist Gradient Boosting",
+    }
     assert best_name in models
     assert best_name in predictions
 
     for model_name, model in models.items():
-        imp_df = extract_feature_importance(model, X_train.columns.tolist())
+        imp_df = extract_feature_importance(
+            model, X_train.columns.tolist(), X_eval=X_test, y_eval=y_test, random_state=42
+        )
         assert len(imp_df) == X_train.shape[1], model_name
         assert imp_df["Rank"].iloc[0] == 1
 
@@ -208,7 +216,12 @@ def test_run_pipeline_end_to_end(tmp_path: Path) -> None:
     )
 
     assert result["selection_metric"] == "CV_AUC_Mean"
-    assert result["best_model_name"] in {"Logistic Regression", "Random Forest", "Decision Tree"}
+    assert result["best_model_name"] in {
+        "Logistic Regression",
+        "Random Forest",
+        "Decision Tree",
+        "Hist Gradient Boosting",
+    }
     assert {"CV_AUC_Mean", "CV_AUC_Std"}.issubset(result["comparison"].columns)
 
     expected_files = [
@@ -236,6 +249,13 @@ def test_run_pipeline_end_to_end(tmp_path: Path) -> None:
     assert metadata["best_model_name"] == result["best_model_name"]
     assert sum(metadata["priority_tier_counts"].values()) == len(df_prospects)
 
+    # Standalone --score-only inference must match training-time scoring.
+    rescored_csv = tmp_path / "rescored.csv"
+    rescored = score_from_bundle(output_dir / "best_model.joblib", prospects_csv, rescored_csv)
+    assert rescored_csv.is_file()
+    assert rescored["BuyProbability"].tolist() == result["scored_prospects"]["BuyProbability"].tolist()
+    assert rescored["PriorityTier"].tolist() == result["scored_prospects"]["PriorityTier"].tolist()
+
 
 def test_run_pipeline_skip_plots_and_validation(tmp_path: Path) -> None:
     df_sales, df_prospects = _make_synthetic_frames()
@@ -249,6 +269,13 @@ def test_run_pipeline_skip_plots_and_validation(tmp_path: Path) -> None:
         run_pipeline(train_csv, prospects_csv, output_dir, test_size=1.2)
     with pytest.raises(ValueError, match="cv_folds"):
         run_pipeline(train_csv, prospects_csv, output_dir, cv_folds=1)
+
+    nan_train = tmp_path / "nan_sales.csv"
+    df_nan = df_sales.copy()
+    df_nan.loc[0, "Buyer"] = float("nan")
+    df_nan.to_csv(nan_train, index=False)
+    with pytest.raises(ValueError, match="missing values"):
+        run_pipeline(nan_train, prospects_csv, output_dir, cv_folds=0)
 
     bad_train = tmp_path / "bad_sales.csv"
     df_bad = df_sales.copy()
